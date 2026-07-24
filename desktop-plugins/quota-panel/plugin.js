@@ -4,7 +4,7 @@
 // 入口钉在窗口标题栏右上角（titleBar.right），点击弹出聚合面板。
 // 数据来自插件后端 GET /api/plugins/quota-panel/quotas（每 60s 轮询，后端另有 20s 缓存）。
 import { haptic, useQuery, Popover, PopoverTrigger, PopoverContent, Codicon, TITLEBAR_AREAS } from '@hermes/plugin-sdk'
-import { useState } from 'react'
+import { useState, useRef, useLayoutEffect } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 // ---------------------------------------------------------------------------
@@ -231,6 +231,48 @@ function BackendDown({ onRetry }) {
 
 function QuotaEntry({ ctx }) {
   const [open, setOpen] = useState(false)
+  const wrapRef = useRef(null)
+
+  // Position by MEASUREMENT, not by rem math: the slot's own clearance calc
+  // under-reserves (reserves 4 system controls, the cluster renders 5), and at
+  // 160% UI zoom any hardcoded rem guess is wrong anyway. Find the system
+  // cluster by STRUCTURE (a fixed strip in the titlebar band holding >=3
+  // buttons — splash overlays and menus never match), then solve the margin
+  // analytically from the chip's current offset: fully idempotent, immune to
+  // repeat calls, zoom levels and layout changes.
+  useLayoutEffect(() => {
+    const wrap = wrapRef.current
+    if (!wrap) return undefined
+    const GAP_PX = 24 // ≈1cm at 160% zoom
+    const findCluster = () =>
+      [...document.querySelectorAll('div')].find(el => {
+        if (getComputedStyle(el).position !== 'fixed') return false
+        const r = el.getBoundingClientRect()
+        return r.top >= 0 && r.top < 100 && r.width > 60 && r.width < 600 &&
+          el.querySelectorAll('button').length >= 3
+      })
+    const adjust = () => {
+      const cluster = findCluster()
+      if (!cluster) {
+        wrap.style.marginRight = '' // fall back to the class margin
+        return
+      }
+      const cur = parseFloat(getComputedStyle(wrap).marginRight) || 0
+      const chipRightAtZeroMargin = wrap.getBoundingClientRect().right + cur
+      const target = chipRightAtZeroMargin - (cluster.getBoundingClientRect().left - GAP_PX)
+      wrap.style.marginRight = `${Math.min(600, Math.max(0, target))}px`
+    }
+    adjust()
+    const t1 = window.setTimeout(adjust, 400)
+    const t2 = window.setTimeout(adjust, 1800)
+    window.addEventListener('resize', adjust)
+    return () => {
+      window.clearTimeout(t1)
+      window.clearTimeout(t2)
+      window.removeEventListener('resize', adjust)
+    }
+  }, [])
+
   const q = useQuery({
     queryKey: ['quota-panel', 'quotas'],
     queryFn: () => ctx.rest('/quotas', { timeoutMs: 35000 }),
@@ -283,13 +325,9 @@ function QuotaEntry({ ctx }) {
     })
   }
 
-  // The titleBar.right slot's own clearance calc reserves room for 4 system
-  // buttons but the cluster renders 5 (layout/haptics/keybinds/settings/
-  // right-sidebar) — the rightmost ~0.75rem of our chip would slide under the
-  // layout-editor button. mr-12 (3rem) = 12px overlap clearance + ~36px (~1cm)
-  // visible gap; the margin zone is click-transparent because the system
-  // cluster paints above us (z-70 > z-10).
+  // Fallback margin before/without measurement (see useLayoutEffect above).
   return jsx('div', {
+    ref: wrapRef,
     className: 'mr-12',
     children: jsxs(Popover, {
       open,

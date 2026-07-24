@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import socket
 import time
 import urllib.error
 import urllib.request
@@ -35,6 +36,35 @@ router = APIRouter()
 _CACHE_TTL = 20.0
 _HTTP_TIMEOUT = 8
 _cache: dict[str, Any] = {"t": 0.0, "data": None}
+
+# chatgpt.com 在国内直连会被重置 TLS（SSL: UNEXPECTED_EOF），必须走本地代理。
+# 网关进程是 GUI 拉起的，没有 shell 的 proxy 环境变量，所以主动探测本机常见
+# 代理端口（Clash Verge 7897 / Clash 7890 / Stash 6152 / v2ray 10809）。
+# False = 尚未探测；探测结果缓存 120s，Codex 请求失败时立即作废重探。
+_PROXY_CACHE: dict[str, Any] = {"t": 0.0, "url": False}
+_PROXY_PORTS = (7897, 7890, 6152, 10809)
+
+
+def _local_proxy_url() -> Optional[str]:
+    """给被墙站点选代理：环境变量优先，其次第一个可连通的本机代理端口。"""
+    for var in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"):
+        v = os.environ.get(var, "").strip()
+        if v.startswith(("http://", "https://")):
+            return v
+    now = time.time()
+    if _PROXY_CACHE["url"] is not False and now - _PROXY_CACHE["t"] < 120:
+        return _PROXY_CACHE["url"] or None
+    url = None
+    for port in _PROXY_PORTS:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                url = f"http://127.0.0.1:{port}"
+                break
+        except OSError:
+            continue
+    _PROXY_CACHE["t"] = now
+    _PROXY_CACHE["url"] = url
+    return url
 
 
 # ---------------------------------------------------------------------------
@@ -56,8 +86,16 @@ def _env_or_dotfile(key: str) -> str:
     return ""
 
 
-def _get_json(url: str, headers: dict[str, str]) -> Any:
+def _get_json(url: str, headers: dict[str, str], via_proxy: bool = False) -> Any:
     req = urllib.request.Request(url, headers=headers)
+    if via_proxy:
+        proxy = _local_proxy_url()
+        if proxy:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            )
+            with opener.open(req, timeout=_HTTP_TIMEOUT) as resp:
+                return json.loads(resp.read().decode("utf-8"))
     with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -138,15 +176,20 @@ def _codex() -> dict[str, Any]:
     if not access_token:
         return {"ok": False, "error": "auth.json 缺少 access_token，请打开 Codex 重新登录"}
 
-    data = _get_json(
-        "https://chatgpt.com/backend-api/wham/usage",
-        {
-            "Authorization": f"Bearer {access_token}",
-            "ChatGPT-Account-Id": account_id,
-            "User-Agent": "codex_cli_rs/0.0.0",
-            "originator": "codex_cli_rs",
-        },
-    )
+    try:
+        data = _get_json(
+            "https://chatgpt.com/backend-api/wham/usage",
+            {
+                "Authorization": f"Bearer {access_token}",
+                "ChatGPT-Account-Id": account_id,
+                "User-Agent": "codex_cli_rs/0.0.0",
+                "originator": "codex_cli_rs",
+            },
+            via_proxy=True,
+        )
+    except Exception:
+        _PROXY_CACHE["url"] = False  # 代理可能失效，下次重新探测
+        raise
 
     rate_limit = data.get("rate_limit") or {}
     credits = data.get("credits") or {}
